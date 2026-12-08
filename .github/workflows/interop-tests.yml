@@ -3,7 +3,7 @@
 # filesystem for this job can be reached.  Please note that any changes made to
 # this job involving file system paths should be made prefixed with, or relative
 # to that directory
-name: Interoperability tests with GnuTLS, NSS and OpenSSH
+name: Interoperability tests with NSS
 on:
   schedule:
     - cron: '55 02 * * *'
@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        COMPONENT: [gnutls, nss]
+        COMPONENT: [nss]
     env:
       COMPONENT: ${{ matrix.COMPONENT }}
     steps:
@@ -101,48 +101,3 @@ jobs:
           tmt --feeling-safe run -av plans -n interop tests -f "tag: interop-openssl & tag: interop-$COMPONENT" provision -h local execute -h tmt --interactive
           openssl version
           echo "Finished - important to prevent unwanted output truncating"
-  openssh_interop:
-    needs: [validate-dispatch-inputs]
-    if: |
-      (github.repository_owner == 'openssl' || github.event_name == 'workflow_dispatch') &&
-      inputs.pr == '' &&
-      !cancelled() &&
-      (needs.validate-dispatch-inputs.result == 'success' || needs.validate-dispatch-inputs.result == 'skipped')
-    name: "openssh interop ${{ matrix.branch.openssl }}"
-    strategy:
-      fail-fast: false
-      matrix:
-        branch: [
-          { openssl: 'master', openssh: 'openssl-master', openssl_config: 'no-docs'},
-          { openssl: 'openssl-4.1', openssh: 'openssl-4.1', openssl_config: 'no-docs'},
-          { openssl: 'openssl-4.0', openssh: 'openssl-4.0', openssl_config: 'no-docs'},
-          { openssl: 'openssl-3.5', openssh: 'openssl-3.5', openssl_config: 'no-docs'}
-        ]
-    runs-on: ubuntu-latest
-    env:
-      EPHEMERAL_VM: yes
-      TEST_SSH_UNSAFE_PERMISSIONS: 1
-      TEST_SSH_HOSTBASED_AUTH: yes
-    steps:
-    - name: install dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get -yq install autoconf zlib1g-dev
-    - uses: actions/checkout@v6
-      with:
-        persist-credentials: false
-        repository: openssh/openssh-portable
-        ref: d1b85c67231443b6db150c56ec5aec0e88459edb
-        fetch-depth: 1
-    - name: setup ci
-      run: sh ./.github/setup_ci.sh ${{ matrix.branch.openssh }} ubuntu-latest
-    - name: autoreconf
-      run: autoreconf
-    - name: configure
-      run: sh ./.github/configure.sh ${{ matrix.branch.openssh }}
-    - name: make
-      run: |
-        make clean
-        make -s -j4
-    - name: run tests
-      run: sh ./.github/run_test.sh

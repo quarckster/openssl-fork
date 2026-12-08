@@ -1,0 +1,94 @@
+# Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+#
+# Licensed under the Apache License 2.0 (the "License").  You may not use
+# this file except in compliance with the License.  You can obtain a copy
+# in the file LICENSE in the source distribution or at
+# https://www.openssl.org/source/license.html
+
+name: Interoperability tests with OpenSSH
+on:
+  schedule:
+    - cron: '55 02 * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Internal: openssl-ci-bot PR number. Leave empty for a normal manual run.'
+        required: false
+        type: string
+      head_sha:
+        description: 'Internal: openssl-ci-bot commit SHA. Leave empty for a normal manual run.'
+        required: false
+        type: string
+      check_run_id:
+        description: 'Internal: openssl-ci-bot check-run ID. Leave empty for a normal manual run.'
+        required: false
+        type: string
+
+# Keep in sync with openssl-ci-bot's run-name parser, and with the Actions statistics
+# collector that attributes CI load by parsing this same string. Both break silently.
+run-name: >-
+  ${{ github.event.inputs.pr && format('ci-dispatch pr={0} head={1} check_run_id={2}', github.event.inputs.pr, github.event.inputs.head_sha, github.event.inputs.check_run_id) || github.workflow }}
+
+concurrency:
+  group: openssh-interop.yml-${{ github.event.inputs.pr || github.run_id }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  # Only a dispatch carries inputs, so this is skipped on the nightly cron.
+  validate-dispatch-inputs:
+    if: |
+      (github.repository_owner == 'openssl' || github.event_name == 'workflow_dispatch') &&
+      (inputs.pr != '' || inputs.head_sha != '' || inputs.check_run_id != '')
+    uses: ./.github/workflows/validate-dispatch-inputs.yml
+    with:
+      pr: ${{ inputs.pr }}
+      head_sha: ${{ inputs.head_sha }}
+      check_run_id: ${{ inputs.check_run_id }}
+
+  openssh_interop:
+    needs: [validate-dispatch-inputs]
+    if: |
+      (github.repository_owner == 'openssl' || github.event_name == 'workflow_dispatch') &&
+      inputs.pr == '' &&
+      !cancelled() &&
+      (needs.validate-dispatch-inputs.result == 'success' || needs.validate-dispatch-inputs.result == 'skipped')
+    name: "openssh interop ${{ matrix.branch.openssl }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [
+          { openssl: 'master', openssh: 'openssl-master', openssl_config: 'no-docs'},
+          { openssl: 'openssl-4.1', openssh: 'openssl-4.1', openssl_config: 'no-docs'},
+          { openssl: 'openssl-4.0', openssh: 'openssl-4.0', openssl_config: 'no-docs'},
+          { openssl: 'openssl-3.5', openssh: 'openssl-3.5', openssl_config: 'no-docs'}
+        ]
+    runs-on: ubuntu-latest
+    env:
+      EPHEMERAL_VM: yes
+      TEST_SSH_UNSAFE_PERMISSIONS: 1
+      TEST_SSH_HOSTBASED_AUTH: yes
+    steps:
+    - name: install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get -yq install autoconf zlib1g-dev
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+        repository: openssh/openssh-portable
+        ref: d1b85c67231443b6db150c56ec5aec0e88459edb
+        fetch-depth: 1
+    - name: setup ci
+      run: sh ./.github/setup_ci.sh ${{ matrix.branch.openssh }} ubuntu-latest
+    - name: autoreconf
+      run: autoreconf
+    - name: configure
+      run: sh ./.github/configure.sh ${{ matrix.branch.openssh }}
+    - name: make
+      run: |
+        make clean
+        make -s -j4
+    - name: run tests
+      run: sh ./.github/run_test.sh

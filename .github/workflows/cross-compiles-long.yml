@@ -1,0 +1,253 @@
+# Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+#
+# Licensed under the Apache License 2.0 (the "License").  You may not use
+# this file except in compliance with the License.  You can obtain a copy
+# in the file LICENSE in the source distribution or at
+# https://www.openssl.org/source/license.html
+
+name: Cross Compile (long)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - 'doc/**'
+      - '*.md'
+      - '*.pod'
+      - 'README*'
+      - 'funding.json'
+      - 'LICENSE.txt'
+      - 'VERSION.dat'
+  push:
+    paths-ignore:
+      - 'doc/**'
+      - '*.md'
+      - '*.pod'
+      - 'README*'
+      - 'funding.json'
+      - 'LICENSE.txt'
+      - 'VERSION.dat'
+
+permissions:
+  contents: read
+
+jobs:
+  cross-compilation:
+    name: cross-compilation (${{ matrix.platform.label || matrix.platform.arch }})
+    # Run the full test suite on push, and on pull requests labelled with
+    # 'extended tests'.  Other pull requests only run the EVP tests.
+    env:
+      EXTENDED: ${{ github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'extended tests') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Entries whose QEMU test run takes over 30 minutes.  The fields are
+        # described in cross-compiles.yml.
+        platform: [
+          {
+            arch: arm-linux-gnueabi,
+            label: armel,
+            libs: libc6-dev-armel-cross,
+            target: linux-armv4,
+            fips: no,
+            tests: -test_includes -test_store -test_x509_store
+          }, {
+            # gcc hppa seems to have some potential compiler issues
+            # with -O2 on this platform, reduce optimization to -01
+            arch: hppa-linux-gnu,
+            label: hppa-static,
+            libs: libc6-dev-hppa-cross,
+            target: -static -O1 -mlong-calls linux-generic32,
+            fips: no,
+            tests: -test_includes -test_store -test_x509_store
+          }, {
+            arch: m68k-linux-gnu,
+            label: m68k-static,
+            libs: libc6-dev-m68k-cross,
+            target: -static -m68040 linux-latomic -Wno-stringop-overflow,
+            fips: no,
+            tests: -test_includes -test_store -test_x509_store
+          }, {
+            arch: sh4-linux-gnu,
+            label: sh4,
+            libs: libc6-dev-sh4-cross,
+            target: no-async linux-latomic,
+            fips: no,
+            tests: -test_includes -test_store -test_x509_store
+          }
+        ]
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+    - name: install package repository
+      if: matrix.platform.ppa != ''
+      run: .github/retry sudo add-apt-repository ppa:${{ matrix.platform.ppa }}
+    - name: install packages (GCC)
+      if: matrix.platform.compiler != 'clang'
+      run: |
+        .github/retry sh -c "sudo apt-get update &&
+          sudo apt-get -yq --allow-unauthenticated --allow-downgrades --allow-remove-essential --allow-change-held-packages install \
+            gcc-${{ matrix.platform.arch }} \
+            ${{ matrix.platform.libs }}"
+    - name: install packages (Clang)
+      if: matrix.platform.compiler == 'clang'
+      run: |
+        .github/retry sh -c "sudo apt-get update &&
+          sudo apt-get -yq --allow-unauthenticated --allow-downgrades --allow-remove-essential --allow-change-held-packages install \
+            clang \
+            binutils-${{ matrix.platform.arch }} \
+            gcc-${{ matrix.platform.arch }} \
+            ${{ matrix.platform.libs }}"
+        # Detect sysroot: Ubuntu <=22.04 uses .../sys-root, 24.04+ installs directly.
+        SYSROOT=/usr/${{ matrix.platform.arch }}/sys-root
+        [ -d "$SYSROOT" ] || SYSROOT=/usr/${{ matrix.platform.arch }}
+        echo "CROSS_SYSROOT=$SYSROOT" >> $GITHUB_ENV
+    - name: checkout fuzz/corpora submodule
+      run: git submodule update --init --depth 1 fuzz/corpora
+
+    - name: config with FIPS (GCC)
+      if: matrix.platform.fips != 'no' && matrix.platform.compiler != 'clang'
+      run: |
+        ./config --banner=Configured --strict-warnings enable-fips enable-lms \
+                 --cross-compile-prefix=${{ matrix.platform.arch }}- \
+                 ${{ matrix.platform.target }}
+    - name: config without FIPS (GCC)
+      if: matrix.platform.fips == 'no' && matrix.platform.compiler != 'clang'
+      run: |
+        ./config --banner=Configured --strict-warnings enable-lms \
+                 --cross-compile-prefix=${{ matrix.platform.arch }}- \
+                 ${{ matrix.platform.target }}
+    - name: config with FIPS (Clang)
+      if: matrix.platform.fips != 'no' && matrix.platform.compiler == 'clang'
+      env:
+        CC: clang --target=${{ matrix.platform.arch }} --sysroot=${{ env.CROSS_SYSROOT }}
+        AR: ${{ matrix.platform.arch }}-ar
+        RANLIB: ${{ matrix.platform.arch }}-ranlib
+        AS: ${{ matrix.platform.arch }}-as
+        # Reset the linker sysroot to / so that absolute-path linker scripts
+        # shipped by libc6-dev-*-cross (e.g. libc.so referencing
+        # /usr/<arch>/lib/libc.so.6) are resolved against the real root
+        # rather than being doubled-prefixed under CROSS_SYSROOT.
+        # LDFLAGS is picked up by OpenSSL's Configure and forwarded to the
+        # linker only, leaving compiler-detection probes unaffected.
+        LDFLAGS: -Wl,--sysroot=/
+      run: |
+        ./config --banner=Configured --strict-warnings enable-fips enable-lms \
+                 ${{ matrix.platform.target }}
+    - name: config without FIPS (Clang)
+      if: matrix.platform.fips == 'no' && matrix.platform.compiler == 'clang'
+      env:
+        CC: clang --target=${{ matrix.platform.arch }} --sysroot=${{ env.CROSS_SYSROOT }}
+        AR: ${{ matrix.platform.arch }}-ar
+        RANLIB: ${{ matrix.platform.arch }}-ranlib
+        AS: ${{ matrix.platform.arch }}-as
+        LDFLAGS: -Wl,--sysroot=/
+      run: |
+        ./config --banner=Configured --strict-warnings enable-lms \
+                 ${{ matrix.platform.target }}
+    - name: config dump
+      run: ./configdata.pm --dump
+
+    - name: make
+      run: make -s -j4
+
+    - name: check ML-KEM VX vector symbols
+      if: matrix.platform.nm_check != ''
+      run: |
+        ${{ matrix.platform.arch }}-nm crypto/ml_kem/libcrypto-lib-ml_kem_vec128.o \
+          | awk '$2 == "T"' \
+          | grep -cE ' (ossl_ml_kem_scalar_ntt_vec128|ossl_ml_kem_scalar_inverse_ntt_vec128|ossl_ml_kem_scalar_inverse_ntt_demontgomerize_vec128|ossl_ml_kem_scalar_mult_add_vec128|ossl_ml_kem_inner_product_montgomery_vec128|ossl_ml_kem_matrix_mult_intt_vec128)$' \
+          | grep -q '^6$'
+
+    - name: check ML-KEM dispatcher references VX symbols
+      # Verify that ml_kem.o (the dispatcher) has unresolved external
+      # references (U-type) to all six vec128 functions and also references
+      # OPENSSL_s390xcap_P.  This proves that the dispatch block in
+      # ml_kem_ntt_init() was compiled in — the standalone vec128 object
+      # check above only verifies that the symbols exist in the vec128 file,
+      # not that the dispatcher actually calls them at runtime.
+      # Note: 'nm' omits the address column for undefined symbols, so
+      # undefined entries look like "                 U symbol_name" and
+      # $1 == "U" is the correct awk field (not $2).
+      if: matrix.platform.nm_check != ''
+      run: |
+        ${{ matrix.platform.arch }}-nm crypto/ml_kem/libcrypto-lib-ml_kem.o \
+          | awk '$1 == "U"' \
+          | grep -cE ' (ossl_ml_kem_scalar_ntt_vec128|ossl_ml_kem_scalar_inverse_ntt_vec128|ossl_ml_kem_scalar_inverse_ntt_demontgomerize_vec128|ossl_ml_kem_scalar_mult_add_vec128|ossl_ml_kem_inner_product_montgomery_vec128|ossl_ml_kem_matrix_mult_intt_vec128)$' \
+          | grep -q '^6$'
+        ${{ matrix.platform.arch }}-nm crypto/ml_kem/libcrypto-lib-ml_kem.o \
+          | awk '$1 == "U"' \
+          | grep -q ' OPENSSL_s390xcap_P$'
+
+    - name: check ML-DSA VX vector symbols
+      if: matrix.platform.nm_check != ''
+      run: |
+        ${{ matrix.platform.arch }}-nm crypto/ml_dsa/libcrypto-lib-ml_dsa_ntt_vec128.o \
+          | awk '$2 == "T"' \
+          | grep -cE ' (ossl_ml_dsa_poly_ntt_vec128|ossl_ml_dsa_poly_ntt_inverse_vec128|ossl_poly_ntt_mult_scalar_vec128)$' \
+          | grep -q '^3$'
+
+    - name: check ML-DSA dispatcher references VX symbols
+      # Verify that ml_dsa_ntt.o (the dispatcher) has unresolved external
+      # references (U-type) to all three vec128 functions.  This proves the
+      # dispatch block was compiled in — the standalone object check above
+      # only verifies that the symbols exist in the vec128 file, not that
+      # the dispatcher actually calls them.
+      if: matrix.platform.nm_check != ''
+      run: |
+        ${{ matrix.platform.arch }}-nm crypto/ml_dsa/libcrypto-lib-ml_dsa_ntt.o \
+          | awk '$1 == "U"' \
+          | grep -cE ' (ossl_ml_dsa_poly_ntt_vec128|ossl_ml_dsa_poly_ntt_inverse_vec128|ossl_poly_ntt_mult_scalar_vec128)$' \
+          | grep -q '^3$'
+
+    - name: install qemu
+      if: matrix.platform.tests != 'none'
+      run: sudo apt-get -yq --allow-unauthenticated --allow-downgrades --allow-remove-essential --allow-change-held-packages install qemu-user
+
+    - name: Set QEMU environment
+      if: matrix.platform.qemucpu != ''
+      run: echo "QEMU_CPU=${{ matrix.platform.qemucpu }}" >> $GITHUB_ENV
+
+    - name: Set OpenSSL caps environment
+      if: matrix.platform.opensslcapsname != ''
+      run: |
+        echo "OPENSSL_${{ matrix.platform.opensslcapsname }}=${{ matrix.platform.opensslcaps }}" >> "$GITHUB_ENV"
+
+    - name: get cpu info
+      if: matrix.platform.tests != 'none'
+      run: |
+         cat /proc/cpuinfo
+         QEMU_LD_PREFIX=/usr/${{ matrix.platform.arch }} ./util/opensslwrap.sh version -c
+    - name: make all tests
+      if: env.EXTENDED == 'true' && matrix.platform.tests == ''
+      run: |
+        .github/workflows/make-test \
+                  TESTS="-test_afalg" \
+                  QEMU_LD_PREFIX=/usr/${{ matrix.platform.arch }}
+    - name: make some tests
+      if: >-
+        matrix.platform.tests != 'none' &&
+        matrix.platform.tests != '' &&
+        (env.EXTENDED == 'true' || matrix.platform.arch == 's390x-linux-gnu')
+      run: |
+        .github/workflows/make-test \
+                  TESTS="${{ matrix.platform.tests }} -test_afalg" \
+                  QEMU_LD_PREFIX=/usr/${{ matrix.platform.arch }}
+    - name: make evp tests
+      if: >-
+        env.EXTENDED != 'true' &&
+        matrix.platform.tests != 'none' &&
+        (matrix.platform.tests == '' || matrix.platform.arch != 's390x-linux-gnu')
+      run: |
+        .github/workflows/make-test \
+                  TESTS="test_evp*" \
+                  QEMU_LD_PREFIX=/usr/${{ matrix.platform.arch }}
+    - name: save artifacts
+      if: success() || failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: "cross-compiles@${{ matrix.platform.label || matrix.platform.arch }}"
+        path: artifacts.tar.gz
+        if-no-files-found: ignore
